@@ -1,0 +1,26 @@
+# Main experiment with four devices sharing the edge.
+#
+#   conda run --no-capture-output -n edgeinf python scripts/run_experiment.py experiments/configs/main_4clients.yaml
+#
+# About 80 minutes.
+# How a run is built from these numbers: the docstring of scripts/run_experiment.py.
+seed: 0
+model: mobilenetv2
+checkpoint: checkpoints/exits_mobilenetv2.pt
+frames: data/frames
+split: test
+devices: [device-1, device-2, device-3, device-4]
+variants: [local, offload, offload_jpeg, split_only, exit_only, joint]
+jpeg_quality: 50           # lowest quality that costs < 0.5 points on val (experiments/jpeg/)
+rate_hz: 5                 # 200 ms between arrivals
+sla:
+  target_ms: 100           # p95 latency (report log, D30)
+  margin: 0.10
+  accuracy_tolerance: 0.005   # plans this close to the most accurate one count as equal
+traces: [static_0p5mbps, static_1mbps, static_2mbps, static_5mbps, static_10mbps, static_20mbps, static_50mbps]
+repeats: 3
+rounds: 4
+block_requests: 25
+block_warmup: 5
+warmup_requests: 60
+rpc_timeout_s: 10.0

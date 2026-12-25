@@ -46,6 +46,40 @@ conda run --no-capture-output -n edgeinf python scripts/run_experiment.py experi
 Every experiment is driven by a YAML file in `experiments/configs/`. Raw results go to `results/`,
 and `scripts/plots.py` generates the figures from them.
 
+## Results in short
+
+MobileNetV2, target: 95% of the requests within 100 ms (`experiments/main/`, figures in `figures/`).
+
+- With 2 Mbit/s and more the joint scheduler answers every request in time, with one device and with
+  four. At 0.5 and 1 Mbit/s it is at the limit of the target with one device (97% and 95% in time, 4 to
+  5 points less accurate) and misses it with four (91% and 90%), as does every other variant.
+- After a drop from 50 to 0.5 Mbit/s it changes its plan in 0.5 s. When the edge fails, no request is
+  lost.
+- It never splits the network: sending a small JPEG or staying on the device with early exits is always
+  better here. Its value is choosing between the two at runtime.
+
+## Reproducing the figures
+
+Needs the trained checkpoints (`scripts/train_backbone.py`, `scripts/train_exits.py`), the exported
+frames (`scripts/export_frames.py`) and an idle laptop with the C3 sleep state off
+(`experiments/calibration.md`). For each figure run the experiments with
+`scripts/run_experiment.py experiments/configs/<name>.yaml`, then the plot command:
+
+| Figure | Configs | `python scripts/plots.py ...` |
+|---|---|---|
+| `baselines_latency` | `baselines_mobilenetv2`, `baselines_resnet18` | `baselines results/baselines_mobilenetv2 results/baselines_resnet18` |
+| `predictor_validation` | `predictor_mobilenetv2`, `predictor_resnet18` | `predictor results/predictor_mobilenetv2 results/predictor_resnet18` |
+| `main_sla`, `main_bytes` | `main_1client`, `main_4clients` | `main results/main_1client results/main_4clients` |
+| `step_timeline` | `step_1client` | `step results/step_1client` |
+| `outage_timeline` | `outage` | `outage results/outage` |
+
+A live view of the scheduler through a slow link and an edge failure (about two minutes, in a terminal
+of at least 112 x 30):
+
+```bash
+conda run --no-capture-output -n edgeinf python scripts/demo.py experiments/configs/demo.yaml
+```
+
 ## Layout
 
 ```

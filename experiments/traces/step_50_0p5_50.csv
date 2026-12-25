@@ -1,0 +1,4 @@
+time_s,rate_mbit,delay_ms,loss_pct
+0,50,20,0
+30,0.5,20,0
+60,50,20,0
