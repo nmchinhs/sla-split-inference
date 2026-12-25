@@ -418,3 +418,20 @@ def test_the_source_hash_changes_with_the_code_and_only_with_the_code(tmp_path):
     assert changed != before
     (root / "edge" / "server.py").rename(root / "edge" / "service.py")
     assert run_experiment.source_hash([], root) not in (before, changed)  # a rename counts
+
+
+def test_deep_sleep_is_read_from_the_deepest_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_experiment, "CPU_IDLE", str(tmp_path / "cpu{cpu}"))
+    assert run_experiment.deep_sleep_off("2") is None
+    for state, disabled in (("state0", "0"), ("state3", "1")):
+        (tmp_path / "cpu2" / state).mkdir(parents=True)
+        (tmp_path / "cpu2" / state / "disable").write_text(disabled + "\n")
+    assert run_experiment.deep_sleep_off("2") is True
+    (tmp_path / "cpu2" / "state3" / "disable").write_text("0\n")
+    assert run_experiment.deep_sleep_off("2") is False
+
+
+def test_a_repeat_that_does_not_exist_is_refused():
+    config = REPO_ROOT / "experiments" / "configs" / "main_1client.yaml"
+    with pytest.raises(ValueError, match="no repeat 3"):
+        run_experiment.run(config, only=3)

@@ -1,6 +1,6 @@
 """Run one experiment config end to end and write one CSV row per request to results/.
 
-    python scripts/run_experiment.py experiments/configs/<name>.yaml [--force]
+    python scripts/run_experiment.py experiments/configs/<name>.yaml [--force] [--repeat N]
 
 Run on the host, with the testbed up (`docker compose up -d --build`) and the machine otherwise
 idle. A config names one model, the variants to compare, and a list of bandwidth traces. Every
@@ -10,7 +10,7 @@ trace is run `repeats` times; one such run writes
     results/<name>/<trace>_r<repeat>.json   the config, the trace, the code version, the blocks
 
 A run whose CSV exists is skipped, so an interrupted experiment continues where it stopped;
-`--force` runs everything again.
+`--force` runs everything again, `--repeat N` only the repeat N.
 
 How a run goes. The link of the device is set with scripts/netem.sh. The variants are not run one
 after another but in blocks that take turns: in every round each variant serves one block of
@@ -82,6 +82,7 @@ SOURCE = REPO_ROOT / "src" / "edgeinf"
 SOURCE_IN_CONTAINER = "/app/src/edgeinf"
 EDGE = "edge"  # name of the edge container
 CGROUP_CPU_MAX = "/sys/fs/cgroup/cpu.max"
+CPU_IDLE = "/sys/devices/system/cpu/cpu{cpu}/cpuidle"
 # The runner keeps to the CPUs of the OS and the edge and never runs on a device's
 # (scripts/gen_compose.py, RESERVED_CORES).
 RUNNER_CPUS = (0, 1)
@@ -373,6 +374,13 @@ def preflight(config: dict) -> dict:
         raise RuntimeError(f"the edge serves {served}, not {config['checkpoint']}")
     if not (REPO_ROOT / config["checkpoint"]).is_file():
         raise RuntimeError(f"{config['checkpoint']} does not exist")
+    cpus = [
+        _output("docker", "inspect", "-f", "{{.HostConfig.CpusetCpus}}", name)
+        for name in config["devices"]
+    ]
+    awake = all(deep_sleep_off(cpu) for cpu in cpus)
+    if not awake:
+        print(f"warning: deep sleep is not off on CPUs {cpus}; the devices' speed will drift")
     return {
         "source_hash": here,
         "git_commit": _output("git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"),
@@ -381,8 +389,19 @@ def preflight(config: dict) -> dict:
         "device_glibc_tunables": _output(
             "docker", "exec", device, "sh", "-c", "echo $GLIBC_TUNABLES"
         ),
+        "device_deep_sleep_off": awake,
         "edge_cpus": _output("docker", "inspect", "-f", "{{.HostConfig.CpusetCpus}}", EDGE),
     }
+
+
+def deep_sleep_off(cpu: str) -> bool | None:
+    """True if the deepest sleep state of CPU `cpu` is switched off; None if that cannot be read.
+
+    A device works in slices of 1 ms. If its core falls into deep sleep between them, waking up
+    takes a part of the next slice that changes with whatever else the laptop does.
+    """
+    states = sorted(Path(CPU_IDLE.format(cpu=cpu)).glob("state*/disable"))
+    return states[-1].read_text().strip() == "1" if states else None
 
 
 def netem(container: str, *setting: object) -> None:
@@ -574,9 +593,14 @@ def run_once(
     return records
 
 
-def run(config_path: Path, force: bool = False) -> None:
-    """Run the experiment described by the YAML file at `config_path`."""
+def run(config_path: Path, force: bool = False, only: int | None = None) -> None:
+    """Run the experiment described by the YAML file at `config_path`.
+
+    `only` limits it to one repeat, so that repeats of two experiments can take turns.
+    """
     config = load_config(config_path)
+    if only is not None and not 0 <= only < config["repeats"]:
+        raise ValueError(f"there is no repeat {only}: the config has {config['repeats']}")
     out_dir = RESULTS_DIR / config_path.stem
     traces = {name: read_trace(TRACE_DIR / f"{name}.csv") for name in config["traces"]}
     labels = REPO_ROOT / config["frames"] / LABELS_FILE.format(split=config["split"])
@@ -590,7 +614,7 @@ def run(config_path: Path, force: bool = False) -> None:
     print(f"{config_path.stem}: {config['model']}, {names}, writing to {out_dir}")
     agents = {device: AgentProcess(device) for device in config["devices"]}
     try:
-        for repeat in range(config["repeats"]):
+        for repeat in range(config["repeats"]) if only is None else [only]:
             order = list(traces)
             random.Random(config["seed"] + repeat).shuffle(order)
             for trace in order:
@@ -641,8 +665,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("config", type=Path, help="YAML file describing the experiment")
     parser.add_argument("--force", action="store_true", help="run again what already has a CSV")
+    parser.add_argument("--repeat", type=int, help="run only this repeat (counted from 0)")
     args = parser.parse_args()
-    run(args.config, args.force)
+    run(args.config, args.force, args.repeat)
 
 
 if __name__ == "__main__":

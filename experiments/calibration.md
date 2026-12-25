@@ -22,6 +22,15 @@ of three repeats). 20% gave 90.9, 89.9 and 91.5 ms, 19% 92.1, 90.8 and 93.7 ms, 
 and 98.9 ms, which restores the 98 ms of this calibration. That the updates are the cause is
 plausible, not proven. The rest of this file describes the calibration of 2026-10-05.
 
+**Since 2026-12-25 the deepest sleep state (C3) of the devices' cores is switched off for
+measurements.** Waking up from it takes up to 350 us, a third of a 1 ms slice, and how often a core
+entered it depended on what else the laptop did: at 18% the same inference took 90 to 124 ms. With C3
+off it takes 100.1, 102.1 and 99.9 ms. The setting is lost at a reboot:
+
+    for c in 2 3 4 5 6 7 8 9; do echo 1 | sudo tee /sys/devices/system/cpu/cpu$c/cpuidle/state3/disable; done
+
+`scripts/run_experiment.py` records it in every run (`device_deep_sleep_off`) and warns if it is on.
+
 With these settings one MobileNetV2 inference at 224x224 takes about **101 ms** on the device when
 requests arrive back to back and about 98 ms when they are separated by idle time. ResNet-18 takes
 about 288 ms and 280 ms. The target was 103-111 ms for MobileNetV2 (section 1).

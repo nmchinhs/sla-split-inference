@@ -58,6 +58,7 @@ BYTES_PER_KB = 1024
 PERCENT = 100.0
 SUMMARY_DECIMALS = 2
 WIDE_AXIS = 100  # ratio of its ends from which a log axis is labelled at powers of ten only
+NARROW_AXIS = 10  # smallest ratio of the ends of the bandwidth estimate's log axis
 
 # One colour per variant, the same in every figure. The order is the project's order of
 # variants; the first three were checked for colour-blind separation as a set (all pairs).
@@ -89,6 +90,7 @@ MAIN_STATISTICS = (
     ("p95_ms", "95th percentile (ms)"),
     ("accuracy_gain", "Accuracy against local (points)"),
 )
+VARIANT_SHIFT = 1.03  # variants are drawn side by side on the bandwidth axis: ratio of neighbours
 SETTLE_S = 5.0  # what counts as "right after" an event in the table of phases
 ERROR_TARGET = 0.15  # PLAN.md Phase 4: median error of the predictor under 15%
 VALIDATED = (("mean", "Mean"), ("p95", "95th percentile"))
@@ -113,7 +115,7 @@ LABEL_SIZE = 8
 LABEL_OFFSET = 7  # points from the last marker to its label
 LABEL_ROOM = 2.6  # the x axis extends to this multiple of the highest bandwidth, for the labels
 LABEL_MIN_RATIO = 1.3  # two line ends closer than this factor get no labels: they would collide
-OVERLOADED_NOTE = "hollow: cannot keep up with the arrivals; latency grows with the run's length"
+OVERLOADED_NOTE = "hollow: cannot keep up with the arrivals; its 95th percentile is not shown"
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -628,12 +630,29 @@ def _log_ticks(axes: plt.Axes) -> None:
     axes.yaxis.set_minor_locator(NullLocator())
 
 
+def _target_line(axes: plt.Axes, target_ms: float) -> None:
+    """Draw the SLA's target as a dashed line with its name at the right end."""
+    axes.axhline(target_ms, color=INK_MUTED, linewidth=1, dashes=(4, 3))
+    axes.annotate(
+        "target",
+        (1, target_ms),
+        xycoords=("axes fraction", "data"),
+        xytext=(3, 0),
+        textcoords="offset points",
+        va="center",
+        fontsize=LABEL_SIZE,
+        color=INK_MUTED,
+        annotation_clip=False,
+    )
+
+
 def plot_main(summary: pd.DataFrame, path: Path, statistics: tuple[tuple[str, str], ...]) -> None:
     """Draw `statistics` (column of the summary, label) against bandwidth and save the figure.
 
     One row of panels per statistic, one column per number of devices, one line per variant.
     Whiskers span the repeats where the summary has `<column>_min` and `_max`. Hollow markers are
     overloaded cells; an overloaded p95 is left out, because it only says how long the run was.
+    Variants are shifted a little along the bandwidth axis, so that equal values stay visible.
     """
     counts = sorted(summary["devices"].unique())
     rates = sorted(summary["rate_mbit"].unique())
@@ -652,13 +671,14 @@ def plot_main(summary: pd.DataFrame, path: Path, statistics: tuple[tuple[str, st
             axes = grid[row][column]
             stem = statistic.removesuffix("_ms")
             unit = statistic[len(stem) :]
-            for variant, colour in VARIANT_COLOURS.items():
+            for place, (variant, colour) in enumerate(VARIANT_COLOURS.items()):
                 line = cells[cells["variant"] == variant].sort_values("rate_mbit")
                 if statistic == "p95_ms":
                     line = line[~line["overloaded"]]
                 if line.empty:
                     continue
                 x, y, lost = line["rate_mbit"], line[statistic], line["overloaded"]
+                x = x * VARIANT_SHIFT ** (place - (len(VARIANT_COLOURS) - 1) / 2)
                 axes.plot(x, y, color=colour, linewidth=LINE_WIDTH, zorder=2)
                 if f"{stem}_min{unit}" in line:
                     low, high = line[f"{stem}_min{unit}"], line[f"{stem}_max{unit}"]
@@ -676,9 +696,7 @@ def plot_main(summary: pd.DataFrame, path: Path, statistics: tuple[tuple[str, st
                         zorder=3,
                     )
             if statistic == "p95_ms":
-                axes.axhline(
-                    cells["target_ms"].iloc[0], color=INK_MUTED, linewidth=1, dashes=(4, 3)
-                )
+                _target_line(axes, cells["target_ms"].iloc[0])
                 axes.set_yscale("log")
                 _log_ticks(axes)
             axes.set_xscale("log")
@@ -773,9 +791,11 @@ def phases(requests: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
     belongs to the phase in which it was due. `reaction_s` is the mean time from the beginning of
     the event until the device started on the first request with another plan (k, tau) than the
     one before the event, and `edge_again_s` until it started on the first request that the edge
-    answered; both are missing in repeats, or phases, where that did not happen. After "edge
-    start" they include `event_s`, the time until the edge had loaded its models and served.
-    `within_target_first` covers only the first SETTLE_S seconds of a phase.
+    answered, if it did not answer the last one before the event; both are missing in repeats, or
+    phases, where that did not happen. After "edge start" they include `event_s`, the time until
+    the edge had loaded its models and served. `within_target_first` covers only the first
+    SETTLE_S seconds of a phase, after "edge start" those from when the edge served again.
+    Latencies are taken per repeat and averaged, as in the other tables.
     """
     rows = []
     for variant, of_variant in requests.groupby("variant", sort=False):
@@ -788,7 +808,8 @@ def phases(requests: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
                 own = mine[mine["repeat"] == repeat]
                 begins = [0.0, *own["began_s"], math.inf]
                 part = run[(run["t_s"] >= begins[number]) & (run["t_s"] < begins[number + 1])]
-                parts.append(part.assign(since_s=part["t_s"] - begins[number]))
+                ready = own["done_s"].iloc[number - 1] if name == "edge start" else begins[number]
+                parts.append(part.assign(since_s=part["t_s"] - ready))
                 begun_s = run["t_s"] + run["wait_ms"] / MS_PER_S - begins[number]
                 before = run[begun_s < 0]
                 now = (begun_s >= 0) & (begun_s < begins[number + 1] - begins[number])
@@ -796,9 +817,12 @@ def phases(requests: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
                     k, tau = before.iloc[-1][["k", "tau"]]
                     other = (run["k"] != k) | (run["tau"] != tau)
                     reactions += list(begun_s[now & other].head(1))
-                    returns += list(begun_s[now & (run["answer"] == "edge")].head(1))
+                    if before.iloc[-1]["answer"] != "edge":
+                        returns += list(begun_s[now & (run["answer"] == "edge")].head(1))
             cell = pd.concat(parts)
             met = cell["latency_ms"] <= cell["target_ms"]
+            soon = cell["since_s"].between(0, SETTLE_S)
+            latencies = [part["latency_ms"] for part in parts]
             rows.append(
                 {
                     "variant": variant,
@@ -806,10 +830,10 @@ def phases(requests: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
                     "from": name,
                     "event_s": took.mean(),
                     "requests": len(cell),
-                    "median_ms": cell["latency_ms"].median(),
-                    "p95_ms": percentile(cell["latency_ms"].tolist(), P95),
+                    "median_ms": pd.Series([part.median() for part in latencies]).mean(),
+                    "p95_ms": pd.Series([percentile(p.tolist(), P95) for p in latencies]).mean(),
                     "within_target": PERCENT * met.mean(),
-                    "within_target_first": PERCENT * met[cell["since_s"] < SETTLE_S].mean(),
+                    "within_target_first": PERCENT * met[soon].mean(),
                     "accuracy": PERCENT * cell["correct"].mean(),
                     "edge_share": PERCENT * (cell["answer"] == "edge").mean(),
                     "reaction_s": pd.Series(reactions, dtype=float).mean(),
@@ -824,8 +848,10 @@ def plot_timeline(requests: pd.DataFrame, events: pd.DataFrame, path: Path) -> N
     """Draw every request of the first repeat over the time of its block, and save the figure.
 
     One panel per variant: latency, coloured by what gave the answer, with the SLA's target
-    dashed and the events as vertical lines. The last panel is joint's bandwidth estimate.
+    dashed. An event is a vertical line where it began, shaded until it was done. The last panel
+    is joint's bandwidth estimate, with a gap while the edge was down and nothing was measured.
     """
+    repeats = requests["repeat"].nunique()
     first = requests["repeat"].min()
     requests, events = requests[requests["repeat"] == first], events[events["repeat"] == first]
     variants = [name for name in VARIANT_COLOURS if name in set(requests["variant"])]
@@ -842,18 +868,24 @@ def plot_timeline(requests: pd.DataFrame, events: pd.DataFrame, path: Path) -> N
     for axes, variant in zip(panels, [*variants, "joint"], strict=True):
         run = requests[requests["variant"] == variant]
         for _, event in events[events["variant"] == variant].iterrows():
+            axes.axvspan(event["began_s"], event["done_s"], color=GRID, linewidth=0, zorder=0)
             axes.axvline(event["began_s"], color=AXIS, linewidth=1, zorder=1)
         _style(axes)
         axes.set_yscale("log")
         if axes is panels[-1]:
-            axes.plot(run["t_s"], run["bw_est_mbps"], color=INK_SECONDARY, linewidth=LINE_WIDTH)
+            estimate = run["bw_est_mbps"].where(run["edge_up"] == 1)
+            axes.plot(run["t_s"], estimate, color=INK_SECONDARY, linewidth=LINE_WIDTH)
+            bottom, top = axes.get_ylim()
+            if top / bottom < NARROW_AXIS:  # a steady link should look steady
+                middle = (bottom * top) ** 0.5
+                axes.set_ylim(middle / NARROW_AXIS**0.5, middle * NARROW_AXIS**0.5)
             _log_ticks(axes)
             axes.set_title("joint: bandwidth estimate", fontsize=9, color=INK, loc="left")
             axes.set_ylabel("Mbit/s", fontsize=LABEL_SIZE, color=INK_SECONDARY)
             continue
         axes.set_ylim(low, high)
         _log_ticks(axes)
-        axes.axhline(run["target_ms"].iloc[0], color=INK_MUTED, linewidth=1, dashes=(4, 3))
+        _target_line(axes, run["target_ms"].iloc[0])
         for answer, colour in ANSWERS.items():
             some = run[run["answer"] == answer]
             axes.scatter(some["t_s"], some["latency_ms"], s=7, color=colour, linewidth=0, zorder=3)
@@ -869,7 +901,8 @@ def plot_timeline(requests: pd.DataFrame, events: pd.DataFrame, path: Path) -> N
             fontsize=LABEL_SIZE,
             color=INK_SECONDARY,
         )
-    panels[-1].set_xlabel("Time in the block (s)", fontsize=9, color=INK_SECONDARY)
+    label = f"Time in the block (s), first of {repeats} repeats"
+    panels[-1].set_xlabel(label, fontsize=9, color=INK_SECONDARY)
     handles = [
         Line2D([], [], linestyle="none", marker="o", color=colour, label=f"answered by: {answer}")
         for answer, colour in ANSWERS.items()

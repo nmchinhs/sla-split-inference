@@ -439,6 +439,23 @@ def test_a_reaction_is_timed_by_when_the_request_was_served_not_when_it_was_due(
     assert after["reaction_s"] == pytest.approx(3.2)
 
 
+def test_the_return_to_the_edge_is_timed_only_if_the_edge_was_left(timeline_runs):
+    requests, events = plots.load_timeline(timeline_runs)
+    assert pd.isna(plots.phases(requests, events)["edge_again_s"].iloc[1])
+    requests["answer"] = ["exit on the device" if t < 12 else "edge" for t in requests["t_s"]]
+    events["event"], events["done_s"] = "edge start", 12.0
+    after = plots.phases(requests, events).to_dict("records")[1]
+    assert after["edge_again_s"] == pytest.approx(2.2)
+    assert after["within_target_first"] == 100.0  # counted from when the edge served again
+
+
+def test_the_p95_of_a_phase_is_averaged_over_the_repeats(timeline_runs):
+    requests, events = plots.load_timeline(timeline_runs)
+    slower = requests.assign(repeat=1, latency_ms=requests["latency_ms"] + 100.0)
+    both = pd.concat([requests, slower]), pd.concat([events, events.assign(repeat=1)])
+    assert plots.phases(*both)["p95_ms"].iloc[0] == pytest.approx(100.0)
+
+
 def test_the_accuracy_is_set_against_local_on_the_same_images(tmp_path):
     for repeat, wrong in ((0, 1), (1, 2)):  # the images of repeat 1 are harder
         rows = [_row("local", 90.0, correct=i >= wrong) for i in range(4)]
