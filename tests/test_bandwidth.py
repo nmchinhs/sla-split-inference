@@ -139,3 +139,30 @@ def test_the_estimate_follows_a_change_of_the_link(link):
     for _ in range(25):  # 0.7 ** 25 of the old value is left
         link.add_transfer(50_000, _round_trip_ms(50_000, 2.0))
     assert link.bw_mbps == pytest.approx(2.0, rel=0.05)
+
+
+def test_a_sample_far_below_the_estimate_replaces_it():
+    link = LinkEstimator()
+    link.add_rtt(20.0)
+    link.add_transfer(48_000, 20.0 + 7.68)
+    assert link.bw_mbps == pytest.approx(50.0)
+    link.add_transfer(6_250, 20.0 + 100.0)
+    assert link.bw_mbps == pytest.approx(0.5)
+
+
+def test_a_transfer_given_up_is_an_upper_bound():
+    link = LinkEstimator()
+    link.add_timeout(48_000, 150.0)  # nothing known yet: nothing to correct
+    assert link.bw_mbps is None
+    link.add_rtt(20.0)
+    link.add_transfer(48_000, 20.0 + 7.68)
+    link.add_timeout(10_000, 180.0)
+    assert link.bw_mbps == pytest.approx(0.5)
+    link.add_timeout(48_000, 180.0)  # allows more than the estimate: no news
+    assert link.bw_mbps == pytest.approx(0.5)
+
+
+def test_an_inflated_rtt_does_not_make_the_next_probe_look_impossible():
+    link = LinkEstimator()
+    link.add_rtt(900.0)
+    assert link.rtt_probe_ms() == 50.0

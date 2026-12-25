@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,9 @@ from edgeinf.models.multi_exit import add_exits, build_model
 from edgeinf.models.split import exit_check, pack, run_blocks, run_head, run_tail, top1
 from edgeinf.profiler.layer_profile import raw_image
 from edgeinf.rpc import inference_pb2 as pb
+from edgeinf.scheduler.joint import Planner
+from edgeinf.scheduler.predictor import Link, load_profiles
+from edgeinf.scheduler.sla import LatencyBound
 
 RAW_IMAGE_BYTES = 150_550  # 3 x 224 x 224 bytes and a 22-byte header
 JPEG_QUALITY = 90
@@ -395,15 +399,51 @@ def _aged(link: LinkEstimator) -> LinkEstimator:
     return link
 
 
-def test_a_device_without_an_edge_or_with_an_edge_that_is_down_does_not_probe(
-    model, client, monkeypatch
-):
-    Device(model, client=None).probe(budget_s=WAIT_S)  # nothing to ask: must not raise
+def test_a_device_without_an_edge_does_not_probe(model):
+    device = Device(model, client=None)
+    device.probe(budget_s=WAIT_S)  # nothing to ask: must not raise
+    assert device.known_link() is None
+
+
+def test_a_probe_the_link_cannot_carry_is_given_up_within_the_pause(model, client, monkeypatch):
+    device = Device(model, client)
+    device.link.add_rtt(20.0)
+    device.link.add_transfer(48_000, 27.68)  # 50 Mbit/s, but the link has just become slow
+    device.link._bw_at = float("-inf")
+    timeouts = []
+
+    def slow(padding=b"", timeout_s=None):
+        timeouts.append(timeout_s)
+        time.sleep(timeout_s)
+
+    monkeypatch.setattr(client, "health", slow)
+    device.probe(budget_s=0.1)
+    assert timeouts == [pytest.approx(0.09)]
+    assert device.link.bw_mbps < 10
+
+
+def test_a_down_edge_is_asked_in_the_pauses_whether_it_is_back(model, client, monkeypatch):
     sizes = _recorded_health(client, monkeypatch)
+    device = Device(model, client)
+    device.probe(budget_s=WAIT_S)
+    assert device.known_link() is not None
+    device.edge_up = False
+    assert device.known_link() is None
+    sizes.clear()
+    device.probe(budget_s=0.0)  # no time for it
+    assert sizes == [] and not device.edge_up
+    device.probe(budget_s=WAIT_S)
+    assert sizes == [0] and device.edge_up
+
+
+def test_an_edge_that_stays_down_is_not_asked_before_every_request(model, client, monkeypatch):
+    asked = []
+    monkeypatch.setattr(client, "health", lambda padding=b"", timeout_s=None: asked.append(1))
     device = Device(model, client)
     device.edge_up = False
     device.probe(budget_s=WAIT_S)
-    assert sizes == []
+    device.probe(budget_s=WAIT_S)
+    assert len(asked) == 1 and not device.edge_up
 
 
 # ------------------------------------------------------------------------------ arrivals
@@ -437,12 +477,17 @@ class _ScriptedDevice:
         self.link = LinkEstimator(clock=clock)
         self.probes: list[tuple[float, float]] = []  # (when, budget in s)
         self.bw_after: list[float] = []  # the bandwidth estimate after each request
+        self.plans: list[Plan] = []
+
+    def known_link(self) -> Link | None:
+        return None if self.link.bw_mbps is None else Link(self.link.bw_mbps, 21.0)
 
     def probe(self, budget_s: float) -> None:
         self.probes.append((self.clock.now, budget_s))
 
     def infer(self, frame: torch.Tensor, plan: Plan) -> Answer:
         self.started_at.append(self.clock.now)
+        self.plans.append(plan)
         self.frames.append(int(frame[0, 0, 0, 0]))
         self.clock.now += self.service_s.pop(0)
         if self.bw_after:
@@ -580,6 +625,60 @@ def test_the_device_may_probe_in_the_pause_before_the_next_arrival():
     when, budget_s = device.probes[0]
     assert when == pytest.approx(100.03)
     assert budget_s == pytest.approx(0.07)
+
+
+def test_with_a_planner_the_plan_follows_the_link_and_the_row_says_what_was_served():
+    clock = _Clock()
+    device = _ScriptedDevice(clock, [0.03] * 4, labels=[0] * 4)
+    device.link.bw_mbps = 20.0
+    device.bw_after = [20.0, 0.5, 0.5, 20.0]
+    sla = LatencyBound(target_ms=100.0, margin=0.1, accuracy_tolerance=0.005)
+    planner = Planner(load_profiles("mobilenetv2"), "joint", sla, 200.0, jpeg_quality=50)
+    seen = []
+    rows = serve(
+        device,
+        _numbered_frames(4),
+        [0] * 4,
+        planner,
+        rate_hz=5,
+        warmup=0,
+        device_id="device-7",
+        clock=clock,
+        sleep=clock.sleep,
+        wall=clock.wall,
+        on_row=seen.append,
+    )
+    jpeg, exits = Plan("joint", 0, 1.0, 50), Plan("joint", 20, 0.6)
+    assert device.plans == [jpeg, jpeg, exits, exits]
+    assert [(row["k"], row["tau"]) for row in rows] == [(p.k, p.tau) for p in device.plans]
+    assert seen == rows
+
+
+def test_a_device_that_never_needs_the_edge_does_not_probe():
+    clock = _Clock()
+    device = _ScriptedDevice(clock, [0.03] * 3, labels=[0] * 3)
+    _serve(clock, device, labels=[0] * 3, rate_hz=5, plan=Plan("local", 20))
+    assert device.probes == []
+
+
+def test_the_first_request_arrives_at_the_agreed_time():
+    clock = _Clock()
+    device = _ScriptedDevice(clock, [0.03] * 2, labels=[0] * 2)
+    rows = serve(
+        device,
+        _numbered_frames(2),
+        [0] * 2,
+        Plan("offload", 0),
+        rate_hz=5,
+        warmup=0,
+        device_id="device-7",
+        clock=clock,
+        sleep=clock.sleep,
+        wall=clock.wall,
+        start_at=WALL_START + 0.7,
+    )
+    assert [row["timestamp"] - WALL_START for row in rows] == pytest.approx([0.7, 0.9])
+    assert device.started_at == pytest.approx([100.7, 100.9])
 
 
 def test_back_to_back_requests_leave_no_pause_to_probe_in():
@@ -749,6 +848,20 @@ def test_a_pinned_job_needs_a_split_point_and_a_threshold(workspace, change, mes
     job = {**workspace, "variant": "pinned", "indices": [0], "warmup": 0, "k": 5, "tau": 0.9}
     with pytest.raises(ValueError, match=message):
         Agent("device-3", edge_addr=None).run({**job, **change})
+
+
+@pytest.mark.parametrize("variant", ["split_only", "exit_only", "joint"])
+def test_a_job_can_run_the_scheduled_variants(exit_workspace, edge_addr, variant):
+    sla = {"target_ms": 100.0, "margin": 0.1, "accuracy_tolerance": 0.005}
+    job = {**exit_workspace, "variant": variant, "indices": [0, 1], "warmup": 0, "rate_hz": 5}
+    job["jpeg_quality"] = 50  # one the saved profiles have
+    streamed = []
+    agent = Agent("device-1", edge_addr)
+    rows = agent.run({**job, "sla": sla, "stream": True}, on_row=streamed.append)["rows"]
+    assert [row["variant"] for row in rows] == [variant] * 2
+    assert streamed == rows
+    with pytest.raises(ValueError, match="sla"):
+        agent.run(job)
 
 
 def test_a_reply_says_what_the_device_believes_about_the_link(workspace, edge_addr):

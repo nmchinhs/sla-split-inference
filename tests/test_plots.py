@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from edgeinf.common.logging import RequestLog
@@ -364,3 +365,91 @@ def test_the_validation_figure_is_written(pinned_runs, tmp_path):
 def test_the_summary_still_works_on_runs_of_pinned_plans(pinned_runs):
     summary = plots.summarise(plots.load_runs(pinned_runs))
     assert set(summary["variant"]) == {"pinned"}
+
+
+# ------------------------------------------------------------------------------ the main results
+
+
+SLA = {"target_ms": 100, "margin": 0.1, "accuracy_tolerance": 0.005}
+
+
+def _with_sla(folder: Path, **config) -> None:
+    for path in folder.glob("*.json"):
+        record = json.loads(path.read_text())
+        record["config"] |= {"sla": SLA, **config}
+        path.write_text(json.dumps(record))
+
+
+def test_the_share_within_the_target_and_the_number_of_devices_are_in_the_summary(tmp_path):
+    for count in (1, 4):
+        folder = tmp_path / f"{count}"
+        rows = [_row("local", 90.0), _row("local", 110.0), _row("local", 100.0), _row("local", 95)]
+        _write_run(folder, "static_5mbps", 5, 0, rows)
+        _with_sla(folder, devices=[f"device-{i}" for i in range(count)])
+    summary = plots.summarise(
+        pd.concat([plots.load_runs(tmp_path / "1"), plots.load_runs(tmp_path / "4")])
+    )
+    assert summary["devices"].tolist() == [1, 4]
+    assert summary["within_target"].tolist() == [75.0, 75.0]
+    summary["target_ms"] = 100.0
+    plots.plot_main(summary, tmp_path / "figure", plots.MAIN_STATISTICS)
+    assert (tmp_path / "figure.png").read_bytes().startswith(PNG_MAGIC)
+
+
+@pytest.fixture
+def timeline_runs(tmp_path) -> Path:
+    """joint, 1 request per second: the link drops at 10 s and the plan changes 2 s later."""
+    start = 1_791_450_000.0
+    rows = []
+    for second in range(20):
+        local = second >= 12
+        latency_ms = 300.0 if 10 <= second < 12 else 50.0
+        changes = {"timestamp": start + second, "bw_est_mbps": 5.0}
+        if local:
+            changes |= {"k": N_BLOCKS, "tau": 0.6, "exited_on_device": True}
+            changes |= {"edge_compute_ms": None}
+        rows.append(_row("joint", latency_ms, **changes))
+    _write_run(tmp_path, "step", 50, 0, rows)
+    _with_sla(tmp_path)
+    path = tmp_path / "step_r0.json"
+    record = json.loads(path.read_text())
+    event = {"event": "link 0.5 Mbit/s", "began": start + 9.8, "done": start + 10.0}
+    block = {"round": 0, "variant": "joint", "n_blocks": N_BLOCKS, "events": [event]}
+    record["blocks"] = [{**block, "round": None, "events": []}, block]
+    path.write_text(json.dumps(record))
+    return tmp_path
+
+
+def test_the_phases_of_a_block_say_how_fast_the_plan_changed(timeline_runs):
+    requests, events = plots.load_timeline(timeline_runs)
+    before, after = plots.phases(requests, events).to_dict("records")
+    assert (before["requests"], after["requests"]) == (10, 10)
+    assert after["event_s"] == pytest.approx(0.2)
+    assert before["within_target"] == 100.0
+    assert after["within_target"] == 80.0
+    assert after["within_target_first"] == 60.0
+    assert after["reaction_s"] == pytest.approx(2.2)  # from the beginning of the event
+    assert after["edge_share"] == 20.0
+
+
+def test_a_reaction_is_timed_by_when_the_request_was_served_not_when_it_was_due(timeline_runs):
+    requests, events = plots.load_timeline(timeline_runs)
+    requests["wait_ms"] = 1000.0  # a backlog of one second
+    after = plots.phases(requests, events).to_dict("records")[1]
+    assert after["reaction_s"] == pytest.approx(3.2)
+
+
+def test_the_accuracy_is_set_against_local_on_the_same_images(tmp_path):
+    for repeat, wrong in ((0, 1), (1, 2)):  # the images of repeat 1 are harder
+        rows = [_row("local", 90.0, correct=i >= wrong) for i in range(4)]
+        rows += [_row("offload", 90.0, correct=i > wrong) for i in range(4)]
+        _write_run(tmp_path, "static_5mbps", 5, repeat, rows)
+    summary = plots.summarise(plots.load_runs(tmp_path)).set_index("variant")
+    assert summary.loc["local", "accuracy_gain"] == 0
+    assert summary.loc["offload", "accuracy_gain"] == -25.0
+    assert summary.loc["offload", "accuracy_gain_min"] == -25.0
+
+
+def test_the_timeline_is_drawn(timeline_runs, tmp_path):
+    plots.plot_timeline(*plots.load_timeline(timeline_runs), tmp_path / "figure")
+    assert (tmp_path / "figure.png").read_bytes().startswith(PNG_MAGIC)

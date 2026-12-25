@@ -1,0 +1,27 @@
+# Smoke test of the edge failure, on val frames.
+#
+#   conda run --no-capture-output -n edgeinf python scripts/run_experiment.py experiments/configs/smoke_outage.yaml
+#
+# About 3 minutes. Not a result.
+# How a run is built from these numbers: the docstring of scripts/run_experiment.py.
+seed: 0
+model: mobilenetv2
+checkpoint: checkpoints/exits_mobilenetv2.pt
+frames: data/frames
+split: val
+devices: [device-1]
+variants: [offload_jpeg, joint]
+jpeg_quality: 50           # lowest quality that costs < 0.5 points on val (experiments/jpeg/)
+rate_hz: 5                 # 200 ms between arrivals
+sla:
+  target_ms: 100           # p95 latency (report log, D30)
+  margin: 0.10
+  accuracy_tolerance: 0.005   # plans this close to the most accurate one count as equal
+edge_outage: {stop_s: 30, start_s: 50}
+traces: [static_20mbps]
+repeats: 1
+rounds: 1
+block_requests: 450
+block_warmup: 0
+warmup_requests: 60
+rpc_timeout_s: 1.0

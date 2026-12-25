@@ -9,8 +9,12 @@ Samples come from two sources.
                 them in the idle time between two requests (device/client.py), so they are never
                 part of a request's latency.
 
-Both estimates are exponentially weighted moving averages. A transfer that took less than
-MIN_TRANSFER_MS on top of the RTT cannot be timed, because the RTT itself varies by about a
+Both estimates are exponentially weighted moving averages, with one exception: a bandwidth sample
+below DROP_RATIO of the estimate replaces it. An average of rates forgets a high old value slowly
+(from 50 to 0.5 Mbps it needs a dozen samples to come near), and until then the device would go on
+sending what the link no longer carries. A probe that got no answer in time also says something:
+the link is no faster than its bytes over the time waited (`add_timeout`). A transfer that took less
+than MIN_TRANSFER_MS on top of the RTT cannot be timed, because the RTT itself varies by about a
 millisecond; it only shows that the link carries those bytes within MIN_TRANSFER_MS, so it can
 raise the estimate to that rate and never lowers it. A probe is sized to take about
 PROBE_TARGET_MS at the current estimate: long enough to time, and no longer.
@@ -27,11 +31,14 @@ from collections.abc import Callable
 ALPHA = 0.3  # weight of a new sample in the moving averages
 PROBE_INTERVAL_S = 2.0  # an estimate older than this is probed for
 PROBE_TARGET_MS = 20.0  # how long the padding of a bandwidth probe should take to send
+DROP_RATIO = 0.5  # a bandwidth sample below this share of the estimate replaces it
 MIN_TRANSFER_MS = 4.0  # a shorter transfer is inside the jitter of the RTT
 PROBE_START_BYTES = 8_000  # padding of a bandwidth probe while there is no estimate
 PROBE_MIN_BYTES = 1_000
 PROBE_MAX_BYTES = 48_000  # below gRPC's initial 64 KB flow-control window
-RTT_GUESS_MS = 50.0  # expected cost of an RTT probe while there is no estimate
+# Expected cost of an RTT probe while there is no estimate, and the most that is ever expected:
+# otherwise one inflated estimate could make every later probe look too long to be tried.
+RTT_GUESS_MS = 50.0
 BW_GUESS_MBPS = 1.0  # expected rate of the first bandwidth probe
 
 BITS_PER_BYTE = 8
@@ -85,9 +92,20 @@ class LinkEstimator:
             if self.bw_mbps is None or at_least > self.bw_mbps:
                 self.bw_mbps = at_least
             return False
-        self.bw_mbps = self._smooth(self.bw_mbps, _rate_mbps(n_bytes, sending_ms))
+        sample = _rate_mbps(n_bytes, sending_ms)
+        if self.bw_mbps is not None and sample < DROP_RATIO * self.bw_mbps:
+            self.bw_mbps = sample
+        else:
+            self.bw_mbps = self._smooth(self.bw_mbps, sample)
         self._bw_at = self._clock()
         return True
+
+    def add_timeout(self, n_bytes: int, waited_ms: float) -> None:
+        """Take a transfer of `n_bytes` that was given up after `waited_ms`: an upper bound."""
+        if self.rtt_ms is None or self.bw_mbps is None or n_bytes <= 0:
+            return
+        at_most = _rate_mbps(n_bytes, max(waited_ms - self.rtt_ms, MIN_TRANSFER_MS))
+        self.bw_mbps = min(self.bw_mbps, at_most)
 
     def rtt_due(self) -> bool:
         """True if the RTT estimate is missing or older than PROBE_INTERVAL_S."""
@@ -106,7 +124,7 @@ class LinkEstimator:
 
     def rtt_probe_ms(self) -> float:
         """How long an RTT probe is expected to take."""
-        return RTT_GUESS_MS if self.rtt_ms is None else self.rtt_ms
+        return RTT_GUESS_MS if self.rtt_ms is None else min(self.rtt_ms, RTT_GUESS_MS)
 
     def bw_probe_ms(self) -> float:
         """How long the next bandwidth probe is expected to take."""

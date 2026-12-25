@@ -14,6 +14,11 @@ Fallback: if the edge does not answer an Infer in time, answers with an error, o
 be down and a Health probe does not say otherwise, the device runs the remaining blocks itself.
 Every fallback is logged.
 
+Scheduling: local, offload, offload_jpeg and pinned keep one plan. For split_only, exit_only and
+joint a Planner (scheduler/joint.py) is asked after every request whether to change the plan.
+While the edge is believed to be down the device asks it now and then, in the pauses between
+requests, whether it is back, because a plan that is all local would never find out.
+
 Exits: with tau < 1 the exit heads before k are checked in order, and the first that is sure
 enough answers; nothing is sent then (models/split.py, `run_head_exits`).
 
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import resource
 import sys
@@ -40,11 +46,14 @@ import torch
 
 from edgeinf.common.grpc_options import GRPC_OPTIONS
 from edgeinf.data.imagenette import load_frames
-from edgeinf.device.bandwidth import LinkEstimator
+from edgeinf.device.bandwidth import PROBE_INTERVAL_S, LinkEstimator
 from edgeinf.models.multi_exit import MultiExitModel, load_checkpoint
 from edgeinf.models.split import TAU_NEVER, pack, run_head_exits, run_tail
 from edgeinf.rpc import inference_pb2 as pb
 from edgeinf.rpc import inference_pb2_grpc as pb_grpc
+from edgeinf.scheduler.joint import SCHEDULED, Planner
+from edgeinf.scheduler.predictor import Link, load_profiles
+from edgeinf.scheduler.sla import LatencyBound
 
 DEFAULT_TIMEOUT_S = 2.0
 HEALTH_TIMEOUT_S = 1.0  # for the probe before an edge believed to be down is used again
@@ -54,8 +63,10 @@ DEVICE_THREADS = 1  # a device has one core
 MS_PER_S = 1e3
 # A probe is made only if this multiple of its expected time fits before the next arrival.
 PROBE_SLACK = 1.5
+# A probe is given up after this share of the pause, so that it never delays the next request.
+PROBE_DEADLINE = 0.9
 
-# The variants whose plan is fixed. The others (split_only, exit_only, joint) need the scheduler.
+# The variants whose plan is fixed. The others (scheduler/joint.py, SCHEDULED) have a Planner.
 VARIANTS = ("local", "offload", "offload_jpeg")
 # Not a variant of the comparison: a plan (k, tau) written in the job, to validate the predictor.
 PINNED = "pinned"
@@ -177,6 +188,28 @@ class Device:
         self.link = link or LinkEstimator()
         self.edge_up = client is not None
         self._requests = 0
+        self._asked_edge_at = -math.inf  # when a down edge was last asked whether it is back
+
+    def known_link(self) -> Link | None:
+        """The link as the scheduler sees it; None if the edge is down or nothing is known yet."""
+        link = self.link
+        if self.client is None or not self.edge_up or link.bw_mbps is None or link.rtt_ms is None:
+            return None
+        return Link(link.bw_mbps, link.rtt_ms, link.queue_len or 0)
+
+    def _look_for_edge(self, budget_ms: float) -> None:
+        """Ask an edge that is down whether it is back, at most every PROBE_INTERVAL_S."""
+        now = time.monotonic()
+        if now - self._asked_edge_at < PROBE_INTERVAL_S:
+            return
+        if self.link.rtt_probe_ms() * PROBE_SLACK > budget_ms:
+            return
+        self._asked_edge_at = now
+        reply, _ = self._timed_health(budget_ms)
+        if reply is not None:
+            log.info("the edge is back")
+            self.edge_up = True
+            self.link.queue_len = reply.queue_len
 
     def infer(self, frame: torch.Tensor, plan: Plan) -> Answer:
         """Serve one 8-bit frame, shape (1, 3, H, W), as `plan` says. Never raises for the edge.
@@ -234,10 +267,16 @@ class Device:
         label = int(run_tail(model, x, plan.k).argmax(1))
         return Answer(label, False, bytes_sent, edge_up=False, rpc_ms=waited_s * MS_PER_S)
 
-    def _timed_health(self, padding: bytes = b"") -> tuple[pb.HealthReply | None, float]:
-        """A Health call and its round trip in ms; the reply is None unless the edge said ok."""
+    def _timed_health(
+        self, budget_ms: float, padding: bytes = b""
+    ) -> tuple[pb.HealthReply | None, float]:
+        """A Health call and how long it took in ms; the reply is None unless the edge said ok.
+
+        It is given up after PROBE_DEADLINE of `budget_ms`, or after HEALTH_TIMEOUT_S.
+        """
+        timeout_s = min(HEALTH_TIMEOUT_S, PROBE_DEADLINE * budget_ms / MS_PER_S)
         start = time.perf_counter()
-        reply = self.client.health(padding, timeout_s=HEALTH_TIMEOUT_S)
+        reply = self.client.health(padding, timeout_s=timeout_s)
         took_ms = (time.perf_counter() - start) * MS_PER_S
         return (reply if reply is not None and reply.ok else None), took_ms
 
@@ -246,16 +285,21 @@ class Device:
 
         Called in the pause before the next request. An empty Health call gives the RTT; one
         with padding gives the bandwidth. A probe is skipped if PROBE_SLACK times its expected
-        time does not fit, and no probe is made while the edge is believed to be down. A probe
-        that gets no answer changes nothing.
+        time does not fit, and given up before the pause ends: after a sudden drop of the bandwidth
+        it is sized for a link that is no longer there. A bandwidth probe that was given up lowers
+        the estimate to what it allows. While the edge is
+        believed to be down, the only probe is the question whether it is back.
         """
-        if self.client is None or not self.edge_up:
+        if self.client is None:
             return
         link, budget_ms = self.link, budget_s * MS_PER_S
+        if not self.edge_up:
+            self._look_for_edge(budget_ms)
+            return
         if link.rtt_due():
             if link.rtt_probe_ms() * PROBE_SLACK > budget_ms:
                 return
-            reply, took_ms = self._timed_health()
+            reply, took_ms = self._timed_health(budget_ms)
             budget_ms -= took_ms
             if reply is None:
                 return
@@ -265,17 +309,19 @@ class Device:
             if link.bw_probe_ms() * PROBE_SLACK > budget_ms:
                 return
             padding = bytes(link.probe_bytes())
-            reply, took_ms = self._timed_health(padding)
+            reply, took_ms = self._timed_health(budget_ms, padding)
             if reply is not None:
                 link.add_transfer(len(padding), took_ms)
                 link.queue_len = reply.queue_len
+            else:
+                link.add_timeout(len(padding), took_ms)
 
 
 def serve(
     device: Device,
     frames: torch.Tensor,
     labels: Sequence[int],
-    plan: Plan,
+    plan: Plan | Planner,
     *,
     rate_hz: float | None,
     warmup: int,
@@ -283,6 +329,8 @@ def serve(
     clock: Callable[[], float] = time.perf_counter,
     sleep: Callable[[float], None] = time.sleep,
     wall: Callable[[], float] = time.time,
+    on_row: Callable[[dict], None] | None = None,
+    start_at: float | None = None,
 ) -> list[dict]:
     """Serve one request per frame, arriving `rate_hz` times per second, and return their rows.
 
@@ -294,13 +342,26 @@ def serve(
     `frames` is uint8, shape (N, 3, H, W), with one true label each. The first `warmup` requests
     are served but get no row. A row has the columns of common/logging.py; its bandwidth
     estimate is the one the request started with. After a request the device may probe the link
-    in the pause that is left before the next arrival. `clock` and `sleep` count seconds, `wall`
-    is Unix time.
+    in the pause that is left before the next arrival, unless its plan never needs the edge
+    (`local`, `exit_only`): then nothing about the link is of use. `start_at` is the Unix time at
+    which the first request arrives (default, or if it is past: at once). `on_row` gets every row
+    at once. With a Planner as `plan` the device first probes the link and plans, and asks the
+    planner after every request, once the probe is done, whether to change the plan for the next
+    one. `clock` and
+    `sleep` count seconds, `wall` is Unix time.
     """
     if rate_hz is not None and rate_hz <= 0:
         raise ValueError(f"rate_hz must be positive, or None for back to back; got {rate_hz}")
+    planner = plan if isinstance(plan, Planner) else None
+    if planner is not None:
+        if planner.uses_edge:
+            device.probe(math.inf)
+        planner.update(device.known_link(), force=True)
+        plan = Plan(planner.variant, *planner.current)
+    probes = planner.uses_edge if planner is not None else plan.variant != "local"
     rows = []
-    start, wall_start = clock(), wall()
+    lead_s = 0.0 if start_at is None else max(start_at - wall(), 0.0)
+    start, wall_start = clock() + lead_s, wall() + lead_s
     for i, label in enumerate(labels):
         due = clock() if rate_hz is None else start + i / rate_hz
         if (idle_s := due - clock()) > 0:
@@ -309,17 +370,20 @@ def serve(
         bw_est_mbps = device.link.bw_mbps
         answer = device.infer(frames[i : i + 1], plan)
         finished = clock()
-        if rate_hz is not None and i + 1 < len(labels):
+        if probes and rate_hz is not None and i + 1 < len(labels):
             if (pause_s := start + (i + 1) / rate_hz - finished) > 0:
                 device.probe(pause_s)
+        served = plan
+        if planner is not None and planner.update(device.known_link()):
+            plan = Plan(planner.variant, *planner.current)
         if i < warmup:
             continue
         row = {
             "timestamp": wall_start + (due - start),
             "device_id": device_id,
-            "variant": plan.variant,
-            "k": plan.k,
-            "tau": plan.tau,
+            "variant": served.variant,
+            "k": served.k,
+            "tau": served.tau,
             "exited_on_device": answer.exited_on_device,
             "latency_ms": (finished - due) * MS_PER_S,
             "bytes_sent": answer.bytes_sent,
@@ -334,6 +398,8 @@ def serve(
             "edge_compute_ms": answer.edge_compute_ms,
         }
         rows.append(row)
+        if on_row is not None:
+            on_row(row)
     return rows
 
 
@@ -345,12 +411,15 @@ class Agent:
         frames_dir    folder with the exported frames (scripts/export_frames.py)
         split         "val" or "test"
         indices       which frames to serve, in this order
-        variant       local, offload, offload_jpeg, or pinned
-        jpeg_quality  for offload_jpeg
+        variant       local, offload, offload_jpeg, split_only, exit_only, joint, or pinned
+        jpeg_quality  for offload_jpeg and joint
+        sla           for split_only, exit_only and joint: the fields of LatencyBound
         k, tau        for pinned: the plan to serve
         rate_hz       requests per second, or null for back to back
         warmup        how many of the first requests get no row
         timeout_s     timeout of an Infer call
+        start_at      optional: Unix time at which the first request arrives
+        stream        optional; true: `run` hands every row to `on_row` as it is made
     The reply is {"rows": one dict per logged request, "minor_faults": page faults while
     serving, "n_blocks": n of the model, the k that means all local, "link": the device's
     estimate of the link when the job ended (bw_mbps, rtt_ms, queue_len)}.
@@ -362,7 +431,20 @@ class Agent:
         self.link = LinkEstimator()  # one link, whichever model is served
         self.devices: dict[str, Device] = {}  # by checkpoint
         self._frames: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+        self._profiles = {}  # by model name
         self._edge_seen = False
+
+    def _planner(self, job: dict, model: str) -> Planner:
+        if not job.get("sla"):
+            raise ValueError(f"variant {job['variant']} needs an sla")
+        if model not in self._profiles:
+            self._profiles[model] = load_profiles(model)
+        rate_hz = job["rate_hz"]
+        interval_ms = math.inf if rate_hz is None else MS_PER_S / rate_hz
+        sla = LatencyBound(**job["sla"])
+        return Planner(
+            self._profiles[model], job["variant"], sla, interval_ms, job.get("jpeg_quality")
+        )
 
     def _await_edge(self) -> None:
         """Wait until the edge says it is healthy; only before the first job that needs it."""
@@ -380,7 +462,7 @@ class Agent:
                 raise RuntimeError(f"no healthy edge at {self.client.addr} after {EDGE_WAIT_S} s")
             time.sleep(EDGE_POLL_S)
 
-    def run(self, job: dict) -> dict:
+    def run(self, job: dict, on_row: Callable[[dict], None] | None = None) -> dict:
         """Serve the requests of one job and return its rows."""
         checkpoint = job["checkpoint"]
         if checkpoint not in self.devices:
@@ -398,9 +480,11 @@ class Agent:
         n_blocks = device.model.num_blocks
         if job["variant"] == PINNED:
             plan = pinned_plan(job.get("k"), job.get("tau"), n_blocks)
+        elif job["variant"] in SCHEDULED:
+            plan = self._planner(job, device.model.name)
         else:
             plan = fixed_plan(job["variant"], n_blocks, job.get("jpeg_quality"))
-        if plan.k < n_blocks:
+        if job["variant"] in SCHEDULED or plan.k < n_blocks:
             self._await_edge()
         if self.client is not None:
             self.client.timeout_s = job["timeout_s"]
@@ -414,6 +498,8 @@ class Agent:
                 rate_hz=job["rate_hz"],
                 warmup=job["warmup"],
                 device_id=self.device_id,
+                on_row=on_row if job.get("stream") else None,
+                start_at=job.get("start_at"),
             )
         faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - faults
         return {
@@ -424,15 +510,23 @@ class Agent:
         }
 
 
+def _print_row(row: dict) -> None:
+    print(json.dumps({"row": row}), flush=True)
+
+
 def main() -> None:
-    """Run as the agent: one JSON job per line on stdin, one JSON reply per line on stdout."""
+    """Run as the agent: one JSON job per line on stdin, one JSON reply per line on stdout.
+
+    A job with "stream" is answered by one line {"row": ...} per request, then the reply.
+    """
     logging.basicConfig(
         level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(message)s"
     )
     torch.set_num_threads(DEVICE_THREADS)
     agent = Agent(os.environ.get("DEVICE_ID", ""), os.environ.get("EDGE_ADDR"))
     for line in sys.stdin:
-        print(json.dumps(agent.run(json.loads(line))), flush=True)
+        reply = agent.run(json.loads(line), on_row=_print_row)
+        print(json.dumps(reply), flush=True)
 
 
 if __name__ == "__main__":

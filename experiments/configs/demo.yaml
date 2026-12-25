@@ -1,0 +1,28 @@
+# The scenario of the demo video, shown live by scripts/demo.py: the link drops to 0.5 Mbit/s and
+# recovers, then the edge container is stopped and started again.
+#
+#   conda run --no-capture-output -n edgeinf python scripts/demo.py experiments/configs/demo.yaml
+#
+# About 2 minutes: 550 requests at 5 per second after a short warm-up. Not an experiment: one device,
+# one pass, nothing is written to results/. The frames are val frames, so the test set stays unused.
+seed: 0
+model: mobilenetv2
+checkpoint: checkpoints/exits_mobilenetv2.pt
+frames: data/frames
+split: val
+devices: [device-1]
+variants: [joint]
+jpeg_quality: 50
+rate_hz: 5
+sla:
+  target_ms: 100
+  margin: 0.10
+  accuracy_tolerance: 0.005
+edge_outage: {stop_s: 65, start_s: 85}
+traces: [demo_50_0p5_50]
+repeats: 1
+rounds: 1
+block_requests: 550
+block_warmup: 0
+warmup_requests: 40
+rpc_timeout_s: 1.0

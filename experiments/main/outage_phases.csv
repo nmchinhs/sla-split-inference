@@ -1,0 +1,7 @@
+variant,phase,from,event_s,requests,median_ms,p95_ms,within_target,within_target_first,accuracy,edge_share,reaction_s,reaction_max_s,edge_again_s
+offload_jpeg,0,start,,443,28.51,29.96,100.0,100.0,87.13,100.0,,,
+offload_jpeg,1,edge stop,0.89,300,96.94,111.64,69.33,62.67,92.0,0.0,,,
+offload_jpeg,2,edge start,5.17,607,28.65,104.96,91.43,36.0,88.47,86.66,,,5.53
+joint,0,start,,447,28.49,29.94,100.0,100.0,87.25,100.0,,,
+joint,1,edge stop,0.86,300,37.77,77.64,97.33,92.0,88.67,0.0,0.31,0.32,
+joint,2,edge start,5.14,603,28.49,53.02,99.34,97.33,87.4,84.58,6.31,7.52,6.31

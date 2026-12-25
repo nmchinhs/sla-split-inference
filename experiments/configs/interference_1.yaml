@@ -1,0 +1,19 @@
+# Do devices slow each other down? `local`, which uses neither link nor edge, on 1 device(s) at once.
+# Run interference_1 and interference_4 in turns: --force repeats a config, and the CSV has to be
+# copied away before the next turn. About 40 seconds.
+seed: 0
+model: mobilenetv2
+checkpoint: checkpoints/exits_mobilenetv2.pt
+frames: data/frames
+split: test
+devices: [device-1]
+variants: [local]
+jpeg_quality: 50
+rate_hz: 5
+traces: [static_50mbps]
+repeats: 1
+rounds: 1
+block_requests: 120
+block_warmup: 5
+warmup_requests: 20
+rpc_timeout_s: 10.0

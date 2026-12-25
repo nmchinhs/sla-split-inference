@@ -1,0 +1,27 @@
+# What the 10% margin on the predicted p95 buys: `joint` without it, against the plan that `joint`
+# takes with it at these bandwidths (all blocks on the device, tau = 0.6), written out so that both
+# take turns in one run. `local` shows the speed of the device at the time.
+#
+#   conda run --no-capture-output -n edgeinf python scripts/run_experiment.py experiments/configs/margin.yaml
+#
+# About 9 minutes.
+seed: 0
+model: mobilenetv2
+checkpoint: checkpoints/exits_mobilenetv2.pt
+frames: data/frames
+split: test
+devices: [device-1]
+variants: [joint, {variant: pinned, k: 20, tau: 0.6}, local]
+jpeg_quality: 50
+rate_hz: 5
+sla:
+  target_ms: 100
+  margin: 0.0
+  accuracy_tolerance: 0.005
+traces: [static_0p5mbps, static_1mbps]
+repeats: 3
+rounds: 4
+block_requests: 25
+block_warmup: 5
+warmup_requests: 60
+rpc_timeout_s: 10.0

@@ -94,7 +94,11 @@ def test_devices_are_given_checkpoints_and_frames_read_only():
     services = gen_compose.build_compose(3, PAIRED)["services"]
     for i in range(1, 4):
         volumes = services[f"device-{i}"]["volumes"]
-        assert volumes == ["./checkpoints:/app/checkpoints:ro", "./data/frames:/app/data/frames:ro"]
+        assert volumes == [
+            "./checkpoints:/app/checkpoints:ro",
+            "./data/frames:/app/data/frames:ro",
+            "./experiments:/app/experiments:ro",
+        ]
         # A device has no dataset and writes nothing to the host.
         assert all(volume.endswith(":ro") for volume in volumes)
         assert not any("imagenette" in volume or "results" in volume for volume in volumes)

@@ -22,11 +22,12 @@ DEFAULT_OUTPUT = REPO_ROOT / "docker-compose.yml"
 # CPUs 0..RESERVED_CORES-1 are for the OS and the edge, which is pinned to them so that it can
 # never run on a device's CPU; devices get the others.
 RESERVED_CORES = 2
-# Each device gets DEVICE_CPU_QUOTA_US of CPU time in every DEVICE_CPU_PERIOD_US: 21% of one CPU
+# Each device gets DEVICE_CPU_QUOTA_US of CPU time in every DEVICE_CPU_PERIOD_US: 18% of one CPU
 # in slices of about 1 ms, which makes MobileNetV2 take about 100 ms as on a Raspberry Pi 4.
+# Until 2026-12-24 it was 21% (1050 / 5000); the host became about 12% faster with its updates.
 # Keep the share an exact whole percent: Docker's systemd cgroup driver rounds anything else up.
-DEVICE_CPU_QUOTA_US = 1_050
-DEVICE_CPU_PERIOD_US = 5_000
+DEVICE_CPU_QUOTA_US = 1_026
+DEVICE_CPU_PERIOD_US = 5_700
 DEVICE_MEMORY = "512m"
 CPU_TOPOLOGY = "/sys/devices/system/cpu/cpu{cpu}/topology/core_id"
 EDGE_PORT = 50051
@@ -40,6 +41,8 @@ NETWORK = "edgenet"
 # test images as 8-bit frames (scripts/export_frames.py). Neither is in the images or in git.
 CHECKPOINTS_MOUNT = "./checkpoints:/app/checkpoints:ro"
 FRAMES_MOUNT = "./data/frames:/app/data/frames:ro"
+# The measured profiles that the scheduler on a device predicts from (scheduler/predictor.py).
+PROFILES_MOUNT = "./experiments:/app/experiments:ro"
 # The models the edge serves. An experiment config must name one of these as its checkpoint. They
 # are the backbones with their exit heads (scripts/train_exits.py); the edge never runs a head.
 EDGE_CHECKPOINTS = ("checkpoints/exits_mobilenetv2.pt", "checkpoints/exits_resnet18.pt")
@@ -109,7 +112,7 @@ def build_compose(n_devices: int, core_of: list[int]) -> dict:
             "cap_add": ["NET_ADMIN"],
             "sysctls": dict(DEVICE_SYSCTLS),
             "environment": {"DEVICE_ID": name, "EDGE_ADDR": f"edge:{EDGE_PORT}"},
-            "volumes": [CHECKPOINTS_MOUNT, FRAMES_MOUNT],
+            "volumes": [CHECKPOINTS_MOUNT, FRAMES_MOUNT, PROFILES_MOUNT],
             "depends_on": ["edge"],
             "networks": [NETWORK],
         }
