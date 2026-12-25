@@ -105,12 +105,15 @@ def screen(
         last, recent = rows[-1], rows[-RECENT:]
         estimate = last["bw_est_mbps"]
         known = "unknown" if estimate is None else f"{estimate:.1f} Mbit/s"
+        measured = f"The device measures the link at {known}"
+        if not last["edge_up"]:
+            measured = f"The device gets no answer from the edge (link before: {known})"
         within = sum(row["latency_ms"] <= target_ms for row in rows) / len(rows)
         within_recent = sum(row["latency_ms"] <= target_ms for row in recent) / len(recent)
         exited = sum(bool(row["exited_on_device"]) for row in recent) / len(recent)
         colour = EDGE_COLOUR if last["k"] < n_blocks else DEVICE_COLOUR
         lines += [
-            f"The device measures the link at {known}",
+            measured,
             f"Its plan   {colour}{BOLD}{describe_plan(last, n_blocks)}{RESET}"
             f"   {DIM}(k = {last['k']}, tau = {last['tau']:g}){RESET}",
             "",
